@@ -14,10 +14,13 @@
 
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSIterator.h>
 #include <pexpert/pexpert.h>
+#include "ArmDTMemoryInfo.h"
 #include "ArmDTPowerTree.h"
 
 // Observation counters describe actual published nubs, not started drivers.
@@ -225,6 +228,59 @@ static void platformStageReset (void)
   for (;;) { __asm__ volatile ("wfe"); }
 }
 
+static void
+setChosenString (IORegistryEntry *chosen, const char *key, const char *value)
+{
+  OSData *data = OSData::withBytes (value, (UInt32)(strlen (value) + 1));
+  if (data == nullptr) {
+    return;
+  }
+  chosen->setProperty (key, data);
+  data->release ();
+}
+
+// SMEM survives from XBL; item 603 carries the actual per-unit DDR vendor and
+// type. Publish them as NUL-terminated data strings, the form System
+// Information's SPMemoryReporter reads from IODeviceTree:/chosen.
+static void
+publishMemoryInfo (IOService *provider)
+{
+  IORegistryEntry *chosen = provider->childFromPath ("chosen", gIODTPlane);
+  if (chosen == nullptr) {
+    return;
+  }
+  IODeviceMemory *memory = IODeviceMemory::withRange (ARM_DT_SMEM_BASE, ARM_DT_SMEM_SIZE);
+  IOMemoryMap *map = memory ? memory->map (kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+  if (memory != nullptr) {
+    memory->release ();
+  }
+  if (map != nullptr) {
+    const volatile uint8_t *base =
+        reinterpret_cast<const volatile uint8_t *>(map->getVirtualAddress ());
+    uint8_t manufacturer = 0, deviceType = 0;
+    uint32_t itemOffset = 0, itemLength = 0;
+    if (base != nullptr &&
+        armdt_smem_ddr_info (base, ARM_DT_SMEM_SIZE, &manufacturer, &deviceType,
+                             &itemOffset, &itemLength) == 0) {
+      const uint32_t maxFreqKhz =
+          armdt_smem_ddr_max_freq_khz (base + itemOffset, itemLength);
+      const char *type = armdt_dram_type_name (deviceType, maxFreqKhz);
+      const char *vendor = armdt_dram_vendor_name (manufacturer);
+      if (type != nullptr) {
+        setChosenString (chosen, "dram-type", type);
+      }
+      if (vendor != nullptr) {
+        setChosenString (chosen, "dram-vendor", vendor);
+      }
+      IOLog ("ArmDTPlatform: SMEM DDR vendor=%u type=%u max=%u kHz -> %s / %s\n",
+             manufacturer, deviceType, maxFreqKhz,
+             type != nullptr ? type : "?", vendor != nullptr ? vendor : "?");
+    }
+    map->release ();
+  }
+  chosen->release ();
+}
+
 bool ArmDTPlatform::configure (IOService *provider)
 {
   IORegistryEntry *cpus = provider->childFromPath ("cpus", gIODTPlane);
@@ -260,6 +316,7 @@ bool ArmDTPlatform::configure (IOService *provider)
   if (!IODTPlatformExpert::configure (provider)) {
     return false;
   }
+  publishMemoryInfo (provider);
   // XNU's IOKitInitializeTime waits up to 30 s for the "IORTC" resource before it sets the calendar. On a platform whose device
   // tree describes no real-time clock (/arm-io/rtc) no driver will ever publish it, and every boot stalled for nearly the whole
   // timeout (sheng: 28 s of silence before storage starts, macOS run43/run44/run47). Such a platform says at once that there is
